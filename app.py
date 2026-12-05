@@ -3,8 +3,6 @@ import os
 import subprocess
 import zipfile
 import shutil
-import tempfile
-from pathlib import Path
 
 st.set_page_config(page_title="Multi-Clipper", page_icon="✂️", layout="wide")
 st.title("✂️ Multi-Clipper — YouTube + Upload → TikTok / Instagram")
@@ -44,29 +42,74 @@ def get_video_resolution(file_path):
 
 
 def download_youtube(url, output_path):
-    """Download best mp4 with audio using yt-dlp"""
-    cmd = [
-        "yt-dlp",
-        "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
-        "--merge-output-format", "mp4",
-        "-o", output_path,
-        "--no-playlist",
-        "--force-overwrites",
-        url
+    """
+    Download best available mp4 with audio.
+    Uses android player_client so it works WITHOUT Deno/Node JS runtime
+    (required on Streamlit Cloud).
+    """
+    # Try several strategies in order
+    strategies = [
+        # 1) Android client – no JS needed, usually works on servers
+        [
+            "yt-dlp",
+            "--extractor-args", "youtube:player_client=android",
+            "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "--merge-output-format", "mp4",
+            "-o", output_path,
+            "--no-playlist",
+            "--force-overwrites",
+            "--no-warnings",
+            url,
+        ],
+        # 2) android_vr fallback
+        [
+            "yt-dlp",
+            "--extractor-args", "youtube:player_client=android_vr",
+            "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "--merge-output-format", "mp4",
+            "-o", output_path,
+            "--no-playlist",
+            "--force-overwrites",
+            "--no-warnings",
+            url,
+        ],
+        # 3) last resort – any format, let yt-dlp choose
+        [
+            "yt-dlp",
+            "--extractor-args", "youtube:player_client=android",
+            "-f", "best",
+            "--merge-output-format", "mp4",
+            "-o", output_path,
+            "--no-playlist",
+            "--force-overwrites",
+            url,
+        ],
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    return result.returncode == 0, result.stderr
+
+    last_err = ""
+    for cmd in strategies:
+        # clean previous attempt
+        if os.path.exists(output_path):
+            try:
+                os.remove(output_path)
+            except Exception:
+                pass
+
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 10000:
+            return True, ""
+        last_err = (result.stderr or result.stdout or "")[-800:]
+
+    return False, last_err
 
 
 def build_ffmpeg_filter(aspect, target_height, orig_w, orig_h):
     """Return vf filter string for crop + scale"""
     if aspect == "Original":
         if target_height and target_height > 0 and orig_h and target_height != orig_h:
-            # only scale height, keep aspect
             return f"scale=-2:{target_height}"
-        return None  # no filter needed
+        return None
 
-    # target aspect ratios
     ratios = {
         "TikTok / Reels (9:16)": 9 / 16,
         "Instagram Feed (1:1)": 1 / 1,
@@ -75,7 +118,6 @@ def build_ffmpeg_filter(aspect, target_height, orig_w, orig_h):
     target_ratio = ratios.get(aspect, 9 / 16)
 
     if not orig_w or not orig_h:
-        # fallback simple scale
         if target_height:
             return f"scale=-2:{target_height}"
         return None
@@ -83,25 +125,21 @@ def build_ffmpeg_filter(aspect, target_height, orig_w, orig_h):
     orig_ratio = orig_w / orig_h
 
     if abs(orig_ratio - target_ratio) < 0.02:
-        # already close, just scale if needed
         if target_height and target_height != orig_h:
             return f"scale=-2:{target_height}"
         return None
 
-    # crop to target ratio (center crop)
+    # center crop to target ratio
     if orig_ratio > target_ratio:
-        # too wide → crop width
         new_w = int(orig_h * target_ratio)
         crop = f"crop={new_w}:{orig_h}"
     else:
-        # too tall → crop height
         new_h = int(orig_w / target_ratio)
         crop = f"crop={orig_w}:{new_h}"
 
     if target_height and target_height > 0:
         return f"{crop},scale=-2:{target_height}"
-    else:
-        return crop
+    return crop
 
 
 def process_clip(input_path, output_path, start, duration, vf_filter):
@@ -109,16 +147,14 @@ def process_clip(input_path, output_path, start, duration, vf_filter):
     cmd = ["ffmpeg", "-y", "-ss", str(start), "-t", str(duration), "-i", input_path]
 
     if vf_filter:
-        # need re-encode
         cmd += [
             "-vf", vf_filter,
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
             "-c:a", "aac", "-b:a", "128k",
             "-movflags", "+faststart",
-            output_path
+            output_path,
         ]
     else:
-        # stream copy (fast)
         cmd += ["-c", "copy", output_path]
 
     result = subprocess.run(cmd, capture_output=True, text=True)
@@ -131,27 +167,28 @@ with st.sidebar:
     aspect = st.selectbox(
         "Format ieșire (aspect ratio)",
         ["Original", "TikTok / Reels (9:16)", "Instagram Feed (1:1)", "Instagram Portrait (4:5)"],
-        index=1
+        index=1,
     )
     resolution = st.selectbox(
         "Rezoluție (înălțime)",
         ["Original", "720p", "1080p", "1440p"],
-        index=0
+        index=0,
     )
     target_height = {
         "Original": 0,
         "720p": 720,
         "1080p": 1080,
-        "1440p": 1440
+        "1440p": 1440,
     }[resolution]
 
     st.markdown("---")
     if st.button("🗑️ Șterge tot și resetează", type="secondary"):
         shutil.rmtree(TEMP_DIR, ignore_errors=True)
         shutil.rmtree(OUTPUT_DIR, ignore_errors=True)
-        for f in ["toate_clipurile.zip", "video_sursa.mp4"]:
+        for f in ["toate_clipurile.zip"]:
             if os.path.exists(f):
                 os.remove(f)
+        st.session_state.pop("yt_downloaded", None)
         st.rerun()
 
 # ===================== SOURCE =====================
@@ -173,7 +210,6 @@ else:
         if st.button("⬇️ Descarcă de pe YouTube"):
             with st.spinner("Se descarcă video-ul... (poate dura 30-90 secunde)"):
                 input_path = os.path.join(TEMP_DIR, "video_sursa.mp4")
-                # clean previous
                 if os.path.exists(input_path):
                     os.remove(input_path)
                 ok, err = download_youtube(yt_url, input_path)
@@ -181,11 +217,15 @@ else:
                     st.success("✅ Video descărcat de pe YouTube!")
                     st.session_state["yt_downloaded"] = True
                 else:
-                    st.error(f"Eroare la descărcare. Verifică linkul sau încearcă din nou.\n{err[:400] if err else ''}")
+                    st.error(
+                        "Eroare la descărcare. Încearcă un alt video sau folosește Upload.\n\n"
+                        f"Detalii tehnice:\n{err[:500] if err else 'necunoscut'}"
+                    )
                     input_path = None
 
-        # if already downloaded in this session
-        if st.session_state.get("yt_downloaded") and os.path.exists(os.path.join(TEMP_DIR, "video_sursa.mp4")):
+        if st.session_state.get("yt_downloaded") and os.path.exists(
+            os.path.join(TEMP_DIR, "video_sursa.mp4")
+        ):
             input_path = os.path.join(TEMP_DIR, "video_sursa.mp4")
 
 # ===================== PREVIEW + SETTINGS =====================
@@ -206,16 +246,24 @@ if input_path and os.path.exists(input_path):
 
     st.subheader("2. Setări tăiere")
 
-    mode = st.radio("Mod de tăiere", ["Batch automat (segmente egale)", "Tăiere manuală (start + end)"], horizontal=True)
+    mode = st.radio(
+        "Mod de tăiere",
+        ["Batch automat (segmente egale)", "Tăiere manuală (start + end)"],
+        horizontal=True,
+    )
 
     clips_to_make = []
 
     if mode == "Batch automat (segmente egale)":
         col_a, col_b = st.columns(2)
         with col_a:
-            seg_length = st.number_input("Lungime segment (secunde)", min_value=3, max_value=120, value=15)
+            seg_length = st.number_input(
+                "Lungime segment (secunde)", min_value=3, max_value=120, value=15
+            )
         with col_b:
-            max_clips = st.number_input("Număr maxim de clipuri", min_value=1, max_value=100, value=20)
+            max_clips = st.number_input(
+                "Număr maxim de clipuri", min_value=1, max_value=100, value=20
+            )
 
         if st.button("🚀 Începe Tăierea Automată", type="primary"):
             for i in range(max_clips):
@@ -228,19 +276,34 @@ if input_path and os.path.exists(input_path):
     else:  # manual
         col_a, col_b = st.columns(2)
         with col_a:
-            start_time = st.number_input("Start (secunde)", min_value=0.0, max_value=max(0.0, duration-1), value=0.0, step=0.5)
+            start_time = st.number_input(
+                "Start (secunde)",
+                min_value=0.0,
+                max_value=max(0.0, duration - 1),
+                value=0.0,
+                step=0.5,
+            )
         with col_b:
-            end_time = st.number_input("End (secunde)", min_value=1.0, max_value=duration, value=min(15.0, duration), step=0.5)
+            end_time = st.number_input(
+                "End (secunde)",
+                min_value=1.0,
+                max_value=duration,
+                value=min(15.0, duration),
+                step=0.5,
+            )
 
         if end_time <= start_time:
             st.warning("End trebuie să fie mai mare decât Start.")
         else:
             if st.button("🚀 Generează clipul selectat", type="primary"):
-                clips_to_make.append((start_time, end_time - start_time, "clip_manual.mp4"))
+                clips_to_make.append(
+                    (start_time, end_time - start_time, "clip_manual.mp4")
+                )
 
     # ===================== PROCESS =====================
     if clips_to_make:
         shutil.rmtree(OUTPUT_DIR, ignore_errors=True)
+ comm.mkdir = OUTPUT_DIR
         os.makedirs(OUTPUT_DIR)
 
         vf = build_ffmpeg_filter(aspect, target_height, orig_w, orig_h)
@@ -259,10 +322,8 @@ if input_path and os.path.exists(input_path):
 
         status.success(f"✅ Gata! Am generat {len(generated)} clipuri.")
 
-        # Show results
         st.subheader("3. Rezultate")
 
-        # ZIP
         zip_name = "toate_clipurile.zip"
         with zipfile.ZipFile(zip_name, "w", zipfile.ZIP_DEFLATED) as zipf:
             for fname, fpath in generated:
@@ -274,7 +335,7 @@ if input_path and os.path.exists(input_path):
                 f,
                 file_name=zip_name,
                 mime="application/zip",
-                type="primary"
+                type="primary",
             )
 
         st.markdown("---")
@@ -292,7 +353,7 @@ if input_path and os.path.exists(input_path):
                         f,
                         file_name=fname,
                         mime="video/mp4",
-                        key=f"dl_{fname}"
+                        key=f"dl_{fname}",
                     )
 
 else:
