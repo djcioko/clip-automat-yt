@@ -303,7 +303,6 @@ if input_path and os.path.exists(input_path):
     # ===================== PROCESS =====================
     if clips_to_make:
         shutil.rmtree(OUTPUT_DIR, ignore_errors=True)
- comm.mkdir = OUTPUT_DIR
         os.makedirs(OUTPUT_DIR)
 
         vf = build_ffmpeg_filter(aspect, target_height, orig_w, orig_h)
